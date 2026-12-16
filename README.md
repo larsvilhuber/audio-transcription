@@ -51,6 +51,13 @@ not leave the machine. Model license: Apache-2.0.
 The 2B model does not use its own timestamps: with transformers 5.27.1 they were
 off by several seconds on audio longer than one 35 s chunk.
 
+Before loading a model, a job waits until one GPU has enough free memory
+(Precise 6 GB, Fast and Cohere 2 Nano 3.5 GB, Cohere 2 6.5 GB; `vram_gb` in
+`transcriber.py`) and uses the freest card. The web page shows the wait and the
+Stop button cancels it. These thresholds are conservative estimates; a job that
+still runs out of memory waits and retries. A waiting job is lost if the service
+restarts.
+
 To compare models on a file:
 
 ```bash

@@ -13,12 +13,19 @@ import storage
 
 load_dotenv()
 
+# Number GPUs the way nvidia-smi does, so the free-memory check and CUDA agree.
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 # Global model cache — one entry per model name, loaded on first use
 _models: dict = {}
 _model_lock = threading.Lock()
 
 _device = "cuda" if torch.cuda.is_available() else "cpu"
 _compute_type = "float16" if _device == "cuda" else "int8"
+_gpu_index = 0  # chosen per job by _wait_for_gpu
+
+GPU_POLL_SECONDS = 15
+OOM_RETRIES = 5
 
 COHERE_LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
 
@@ -28,14 +35,18 @@ COHERE_LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", 
 # seconds on multi-chunk audio with transformers 5.27.1.
 MODELS = {
     "precise": {"group": "WhisperX", "label": "Precise", "hint": "large-v3, slower",
+                "vram_gb": 6.0,
                 "backend": "whisperx", "id": "large-v3"},
     "fast": {"group": "WhisperX", "label": "Fast", "hint": "base, quicker",
+             "vram_gb": 3.5,
              "backend": "whisperx", "id": "base"},
     "cohere2": {"group": "Cohere", "label": "Cohere 2", "hint": "2B, 14 languages",
+                "vram_gb": 6.5,
                 "backend": "cohere", "id": "CohereLabs/cohere-transcribe-2.0",
                 "align": "whisperx", "window_s": 30, "batch": 8,
                 "languages": COHERE_LANGUAGES},
     "cohere2-nano": {"group": "Cohere", "label": "Cohere 2 Nano", "hint": "450M, quicker",
+                     "vram_gb": 3.5,
                      "backend": "cohere", "id": "CohereLabs/cohere-transcribe-2.0-nano",
                      "align": "native", "window_s": 300, "batch": 1,
                      "languages": COHERE_LANGUAGES},
@@ -64,7 +75,7 @@ def _get_model(model_name: str):
     with _model_lock:
         if model_name not in _models:
             _models[model_name] = whisperx.load_model(
-                model_name, _device, compute_type=_compute_type
+                model_name, _device, device_index=_gpu_index, compute_type=_compute_type
             )
     return _models[model_name]
 
@@ -105,6 +116,53 @@ def _unload_models():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _gpu_free_gb():
+    """{CUDA index: free GB} from nvidia-smi, which allocates no GPU memory.
+    Returns {} if it can't be read."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=True, timeout=30,
+        ).stdout
+        free = {int(i): int(mib) / 1024 for i, mib in
+                (line.split(",") for line in out.strip().splitlines())}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible:
+        ids = [int(v) for v in visible.split(",") if v.strip().isdigit()]
+        free = {n: free[i] for n, i in enumerate(ids) if i in free}
+    return free
+
+
+def _wait_for_gpu(job, need_gb, cancelled):
+    """Block until a GPU has need_gb free and select it. False if cancelled."""
+    global _gpu_index
+    if _device != "cuda":
+        return True
+    while not cancelled():
+        free = _gpu_free_gb()
+        if not free:
+            return True  # can't check; try anyway
+        index = max(free, key=free.get)
+        if free[index] >= need_gb:
+            _gpu_index = index
+            torch.cuda.set_device(index)
+            return True
+        job["progress"] = (
+            f"Waiting for GPU memory: {free[index]:.1f} GB free, {need_gb:.1f} GB needed. "
+            "The job starts automatically; you can leave it and find the result "
+            "under Recent transcriptions."
+        )
+        time.sleep(GPU_POLL_SECONDS)
+    return False
+
+
+def _is_out_of_memory(exc):
+    return "out of memory" in str(exc).lower()
 
 
 def convert_to_wav(input_path, output_path):
@@ -375,6 +433,37 @@ def _regroup_by_speaker(words, language):
     return segments
 
 
+def _transcribe_and_diarize(job, spec, audio, language, mode, hf_token, cancelled):
+    """All the GPU work. Returns (words, language, asr_s, diarization_s), or
+    None if cancelled."""
+    backend = _asr_cohere if spec["backend"] == "cohere" else _asr_whisperx
+    asr = backend(job, spec, audio, language, mode, cancelled)
+    # Free ASR and alignment VRAM before diarization.
+    _unload_models()
+    if asr is None or cancelled():
+        return None
+    words, language, transcription_s = asr
+    words = _fill_times(words)
+
+    job["progress"] = "Diarizing speakers..."
+    diarize_model = whisperx.diarize.DiarizationPipeline(
+        token=hf_token, device=_device
+    )
+    t0 = time.time()
+    diarize_segments = diarize_model(audio)
+    diarization_s = time.time() - t0
+    if words:
+        whisperx.assign_word_speakers(
+            diarize_segments,
+            {"segments": [{"start": words[0]["start"], "end": words[-1]["end"],
+                           "words": words}]},
+            fill_nearest=True,
+        )
+    if cancelled():
+        return None
+    return words, language, transcription_s, diarization_s
+
+
 def run_transcription(job, wav_path, filename, model_key: str = DEFAULT_MODEL, language: str | None = None, job_id: str | None = None, mode: str = "verbatim"):
     """Run transcription + diarization and update job dict in-place.
 
@@ -397,34 +486,27 @@ def run_transcription(job, wav_path, filename, model_key: str = DEFAULT_MODEL, l
         audio = whisperx.load_audio(wav_path)
         audio_duration_s = len(audio) / 16000.0
 
-        backend = _asr_cohere if spec["backend"] == "cohere" else _asr_whisperx
-        asr = backend(job, spec, audio, language, mode, cancelled)
-        # Free ASR and alignment VRAM before diarization.
-        _unload_models()
-        if asr is None or cancelled():
+        for attempt in range(OOM_RETRIES + 1):
+            if not _wait_for_gpu(job, spec["vram_gb"], cancelled):
+                job["status"] = "cancelled"
+                return
+            try:
+                processed = _transcribe_and_diarize(
+                    job, spec, audio, language, mode, hf_token, cancelled
+                )
+                break
+            except Exception as exc:
+                if not _is_out_of_memory(exc) or attempt == OOM_RETRIES:
+                    raise
+            # Outside the except block, so the traceback no longer pins tensors.
+            _unload_models()
+            job["progress"] = "Ran out of GPU memory; waiting to retry..."
+            time.sleep(GPU_POLL_SECONDS)
+
+        if processed is None:
             job["status"] = "cancelled"
             return
-        words, language, transcription_s = asr
-        words = _fill_times(words)
-
-        job["progress"] = "Diarizing speakers..."
-        diarize_model = whisperx.diarize.DiarizationPipeline(
-            token=hf_token, device=_device
-        )
-        t0 = time.time()
-        diarize_segments = diarize_model(audio)
-        diarization_s = time.time() - t0
-        if words:
-            whisperx.assign_word_speakers(
-                diarize_segments,
-                {"segments": [{"start": words[0]["start"], "end": words[-1]["end"],
-                               "words": words}]},
-                fill_nearest=True,
-            )
-
-        if cancelled():
-            job["status"] = "cancelled"
-            return
+        words, language, transcription_s, diarization_s = processed
 
         job["progress"] = "Generating output files..."
         segments = _regroup_by_speaker(words, language)

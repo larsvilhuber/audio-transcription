@@ -54,6 +54,7 @@ def finalize_meta(job_id, status, language=None, stats=None, error=None):
     """Merge a final status into the existing meta (preserving created_at etc.)."""
     meta = read_meta(job_id) or {"job_id": job_id}
     meta["status"] = status
+    meta["finished_at"] = time.time()
     if language is not None:
         meta["language"] = language
     if stats is not None:
@@ -134,7 +135,8 @@ def purge_expired(retention_s, protected_ids):
         jid = m.get("job_id")
         if not jid or jid in protected_ids:
             continue
-        if now - m.get("created_at", 0) > retention_s:
+        # Count from completion: a job can wait a long time for GPU memory.
+        if now - m.get("finished_at", m.get("created_at", 0)) > retention_s:
             delete_job(jid)
             removed.append(jid)
     return removed
