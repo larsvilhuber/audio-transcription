@@ -252,8 +252,11 @@
       cursor: pointer;
       color: #374151;
     }
-    #recent-section { margin-top: 2rem; display: none; }
-    #recent-section h2 {
+    #active-section, #recent-section { margin-top: 2rem; display: none; }
+    #active-list { list-style: none; display: flex; flex-direction: column; gap: 0.6rem; }
+    .active-progress { font-size: 0.8rem; color: #555; margin: 0.35rem 0; }
+    .active-progress.failed { color: #b91c1c; }
+    #active-section h2, #recent-section h2 {
       font-size: 0.95rem;
       font-weight: 600;
       color: #374151;
@@ -440,6 +443,11 @@
     </a>
   </div>
 
+  <div id="active-section">
+    <h2>In progress</h2>
+    <ul id="active-list"></ul>
+  </div>
+
   <div id="recent-section">
     <h2>Recent transcriptions</h2>
     <ul id="recent-list"></ul>
@@ -580,8 +588,12 @@
     }
   }
 
+  // True while showing a job picked from "In progress": the upload-based
+  // retranscribe control doesn't belong to it.
+  let following = false;
+
   function maybeShowLangOverride(lang, isForced) {
-    if (langOverride.style.display !== 'none') return;
+    if (following || langOverride.style.display !== 'none') return;
     langSelect.value = lang || '';
     document.getElementById('lang-override-label').textContent =
       isForced ? 'Language (forced)' : 'Auto-detected language';
@@ -603,6 +615,8 @@
   }
 
   function startPolling(jobId, isForced) {
+    clearInterval(pollInterval);
+    loadActive();
     pollInterval = setInterval(async () => {
       try {
         const r = await fetch(`status/${jobId}`);
@@ -650,6 +664,7 @@
     errorMsg.style.display     = 'none';
     langOverride.style.display = 'none';
     currentJobId = null;
+    following = false;
     showSpinner('Uploading...');
 
     const model = checkedModel();
@@ -728,7 +743,7 @@
   function modelLabel(m) { return m === 'vtt' ? 'VTT' : findModel(m)?.label ?? m ?? 'Precise'; }
 
   function restoreJob(item) {
-    if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+    if (pollInterval) stopRunning();
     currentJobId = item.job_id;
     errorMsg.style.display = 'none';
     showDone(item.job_id, item.language, item.stats);
@@ -743,6 +758,7 @@
     downloads.style.display    = 'none';
     statsBox.style.display     = 'none';
     currentJobId = null;
+    following = false;
     showSpinner('Queued — waiting for transcription...');
     statusBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     try {
@@ -902,6 +918,89 @@
     } catch (_) { /* ignore */ }
   }
 
+  // ---- Waiting and running jobs (server-side, so they survive a reload) ----
+  const activeSection = document.getElementById('active-section');
+  const activeList    = document.getElementById('active-list');
+  let runningIds = new Set();
+
+  function followJob(job) {
+    following = true;
+    currentJobId = job.job_id;
+    downloads.style.display    = 'none';
+    statsBox.style.display     = 'none';
+    errorMsg.style.display     = 'none';
+    langOverride.style.display = 'none';
+    showSpinner(job.progress || 'Processing...');
+    stopBtn.style.display = 'inline-block';
+    stopBtn.disabled = false;
+    stopBtn.textContent = '⏹ Stop';
+    startPolling(job.job_id, false);
+    statusBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function renderActive(jobs) {
+    activeList.innerHTML = '';
+    activeSection.style.display = jobs.length ? 'block' : 'none';
+    jobs.forEach(job => {
+      const failed = job.status === 'error';
+      const li = document.createElement('li');
+      li.className = 'recent-item';
+
+      const name = document.createElement('button');
+      name.className = 'recent-name';
+      name.textContent = job.filename || '(untitled)';
+      name.title = name.textContent;
+      if (!failed) name.addEventListener('click', () => followJob(job));
+      li.appendChild(name);
+
+      const meta = document.createElement('div');
+      meta.className = 'recent-meta';
+      const when = document.createElement('span');
+      when.textContent = timeAgo(job.created_at);
+      const mb = document.createElement('span');
+      mb.className = 'recent-badge';
+      mb.textContent = modelLabel(job.model);
+      meta.append(when, mb);
+      li.appendChild(meta);
+
+      const progress = document.createElement('div');
+      progress.className = failed ? 'active-progress failed' : 'active-progress';
+      progress.textContent = failed ? `Failed: ${job.error}` : job.progress;
+      li.appendChild(progress);
+
+      const actions = document.createElement('div');
+      actions.className = 'recent-actions';
+      const stop = document.createElement('button');
+      stop.className = 'recent-retr';
+      stop.textContent = failed ? 'Dismiss' : '⏹ Stop';
+      stop.addEventListener('click', async () => {
+        stop.disabled = true;
+        try {
+          await fetch(`cancel/${job.job_id}`, { method: 'POST' });
+        } catch (_) { /* ignore */ }
+        loadActive();
+      });
+      actions.appendChild(stop);
+      li.appendChild(actions);
+      activeList.appendChild(li);
+    });
+  }
+
+  async function loadActive() {
+    try {
+      const r = await fetch('active');
+      if (!r.ok) return;
+      const jobs = await r.json();
+      renderActive(jobs);
+      const now = new Set(jobs.filter(j => j.status === 'running').map(j => j.job_id));
+      // Something left the running state: it may now be under Recent.
+      if ([...runningIds].some(id => !now.has(id))) loadRecent();
+      runningIds = now;
+    } catch (_) { /* ignore */ }
+  }
+
+  loadActive();
+  setInterval(loadActive, 4000);
   loadRecent();
 </script>
 </body>
