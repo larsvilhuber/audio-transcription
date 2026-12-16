@@ -1,6 +1,6 @@
 [project]
 name = "audio-transcription"
-version = "2.0.0"
+version = "2.0.1"
 description = "Flask app for audio transcription using WhisperX or Cohere Transcribe"
 requires-python = "==3.12.*"
 dependencies = [

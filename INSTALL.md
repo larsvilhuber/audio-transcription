@@ -52,7 +52,7 @@ for m in cohere-transcribe-2.0 cohere-transcribe-2.0-nano; do
 done
 ```
 
-GPU memory: the 2B model peaked near 5 GB and Nano near 1.3 GB on short test files.
+GPU memory per job, including alignment and diarization: up to about 6.5 GB (see README).
 
 ## 4. Test the Flask app directly
 
