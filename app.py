@@ -13,7 +13,7 @@ from flask import Flask, request, jsonify, render_template, send_file
 import storage
 from transcriber import (
     convert_to_wav, transcription_proc, segments_to_text, segments_to_docx,
-    MODEL_FAST, MODEL_PRECISE,
+    MODELS, DEFAULT_MODEL, TRANSCRIPT_MODES,
 )
 from vtt import parse_vtt
 
@@ -97,15 +97,26 @@ def _allowed(filename: str) -> bool:
     return Path(filename).suffix.lower() in ALLOWED_EXTENSIONS
 
 
-def _start_job(job_id, filename, model_choice, language, wav_path, created_at):
+def _check_choice(model_choice, language, mode):
+    """Return an error message for an unusable model/language/mode, else None."""
+    if model_choice not in MODELS:
+        return "Unknown model"
+    if mode not in TRANSCRIPT_MODES:
+        return "Unknown transcript mode"
+    supported = MODELS[model_choice].get("languages")
+    if language and supported and language not in supported:
+        return f"{MODELS[model_choice]['label']} does not support that language"
+    return None
+
+
+def _start_job(job_id, filename, model_choice, language, wav_path, created_at, mode):
     """Write the initial meta, spawn the worker subprocess, and start the
     thread that reaps it. Shared by /upload and /retranscribe."""
-    model_name = MODEL_FAST if model_choice == "fast" else MODEL_PRECISE
-
     storage.write_meta(job_id, {
         "job_id": job_id,
         "filename": filename,
         "model": model_choice,
+        "transcript_mode": mode,
         "status": "running",
         "language": None,
         "created_at": created_at,
@@ -129,7 +140,7 @@ def _start_job(job_id, filename, model_choice, language, wav_path, created_at):
 
     p = _mp_ctx.Process(
         target=transcription_proc,
-        args=(job, wav_path, filename, model_name, language, job_id),
+        args=(job, wav_path, filename, model_choice, language, job_id, mode),
         daemon=True,
     )
     with _PROCESSES_LOCK:
@@ -207,7 +218,16 @@ def _load_jobs_from_disk():
 
 @app.route("/")
 def index():
-    return render_template("index.html", base_path=BASE_PATH, version=VERSION)
+    groups = {}
+    for key, spec in MODELS.items():
+        groups.setdefault(spec["group"], []).append(
+            {"key": key, "label": spec["label"], "hint": spec["hint"],
+             "languages": spec.get("languages")}
+        )
+    return render_template(
+        "index.html", base_path=BASE_PATH, version=VERSION,
+        model_groups=groups, default_model=DEFAULT_MODEL,
+    )
 
 
 @app.errorhandler(413)
@@ -229,11 +249,16 @@ def upload():
     if Path(f.filename).suffix.lower() == ".vtt":
         return _handle_vtt(f)
 
-    model_choice = request.form.get("model", "precise")
+    model_choice = request.form.get("model", DEFAULT_MODEL)
+    mode = request.form.get("transcript_mode", "verbatim")
 
     language = request.form.get("language") or None
     if language and (len(language) > 8 or not language.isalpha()):
         language = None
+
+    error = _check_choice(model_choice, language, mode)
+    if error:
+        return jsonify({"error": error}), 400
 
     job_id = str(uuid.uuid4())
     suffix = Path(f.filename).suffix.lower()
@@ -252,7 +277,7 @@ def upload():
         storage.delete_job(job_id)
         return jsonify({"error": str(exc)}), 500
 
-    _start_job(job_id, f.filename, model_choice, language, wav_path, time.time())
+    _start_job(job_id, f.filename, model_choice, language, wav_path, time.time(), mode)
     return jsonify({"job_id": job_id})
 
 
@@ -338,10 +363,17 @@ def retranscribe(job_id):
         return jsonify({"error": "VTT files are not transcribed"}), 400
 
     data = request.get_json(silent=True) or {}
-    model_choice = data.get("model") or old.get("model") or "precise"
+    model_choice = data.get("model")
+    if not model_choice:
+        model_choice = old.get("model") if old.get("model") in MODELS else DEFAULT_MODEL
+    mode = data.get("transcript_mode") or old.get("transcript_mode") or "verbatim"
     language = data.get("language") or None
     if language and (len(language) > 8 or not language.isalpha()):
         language = None
+
+    error = _check_choice(model_choice, language, mode)
+    if error:
+        return jsonify({"error": error}), 400
 
     filename = old.get("filename") or "audio"
     new_id = str(uuid.uuid4())
@@ -356,7 +388,7 @@ def retranscribe(job_id):
         storage.delete_job(new_id)
         return jsonify({"error": str(exc)}), 500
 
-    _start_job(new_id, filename, model_choice, language, wav_path, time.time())
+    _start_job(new_id, filename, model_choice, language, wav_path, time.time(), mode)
     return jsonify({"job_id": new_id})
 
 

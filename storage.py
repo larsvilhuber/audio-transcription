@@ -118,6 +118,7 @@ def list_done():
             "created_at": m.get("created_at"),
             "language": m.get("language"),
             "model": m.get("model"),
+            "transcript_mode": m.get("transcript_mode"),
             "stats": m.get("stats"),
         }
         for m in metas

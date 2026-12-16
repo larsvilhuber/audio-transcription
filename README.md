@@ -31,3 +31,28 @@ HF_TOKEN=your_token_here
 ```
 
 You must also accept the user conditions for the pyannote diarization models on Hugging Face.
+
+## Web app models
+
+`app.py` (see INSTALL.md) offers four models. All get speaker labels from pyannote.
+
+| Choice | Model | Word timestamps | Languages |
+|---|---|---|---|
+| Precise (default) | WhisperX `large-v3` | WhisperX alignment | Whisper's |
+| Fast | WhisperX `base` | WhisperX alignment | Whisper's |
+| Cohere 2 | [`cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B) | WhisperX alignment | 14 |
+| Cohere 2 Nano | [`cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M) | the model's own | 14 |
+
+Cohere languages: ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh. The
+language is detected with Whisper `base` unless chosen. Cohere models also offer
+a verbatim or clean (no filler words) transcript. Both run locally; audio does
+not leave the machine. Model license: Apache-2.0.
+
+The 2B model does not use its own timestamps: with transformers 5.27.1 they were
+off by several seconds on audio longer than one 35 s chunk.
+
+To compare models on a file:
+
+```bash
+uv run python scripts/compare_backends.py audio.m4a --models precise,cohere2,cohere2-nano
+```
