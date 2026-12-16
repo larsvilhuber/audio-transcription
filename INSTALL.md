@@ -43,6 +43,17 @@ uv sync
 This creates `.venv` and `uv.lock`. The systemd service below still points
 straight at `.venv/bin/python`, so no further wiring is needed.
 
+Optionally pre-download the Cohere models (about 5.3 GB, as the service user),
+so the first job does not wait for them:
+
+```bash
+for m in cohere-transcribe-2.0 cohere-transcribe-2.0-nano; do
+  uv run hf download CohereLabs/$m --include '*.json' '*.jinja' '*.safetensors' --exclude 'fp8*' 'tests/*'
+done
+```
+
+GPU memory: the 2B model peaked near 5 GB and Nano near 1.3 GB on short test files.
+
 ## 4. Test the Flask app directly
 
 ```bash
@@ -129,7 +140,8 @@ curl -s http://127.0.0.1:5000/        # returns HTML
 # Through nginx
 curl -s http://cv-ai/audio/            # returns HTML
 
-# Upload test (model: "fast" or "precise")
+# Upload test (model: precise, fast, cohere2 or cohere2-nano;
+# optional transcript_mode: verbatim or clean, used by the Cohere models)
 curl -s -X POST http://cv-ai/audio/upload \
      -F "audio=@test.mp3" \
      -F "model=precise"
@@ -152,6 +164,9 @@ sudo journalctl -u audio-transcription -f
 ---
 
 ## Updating
+
+Upgrading from 1.x to 2.0.0 changes Python dependencies (transformers 5), so
+`uv sync` is required before restarting.
 
 ```bash
 cd /home/transcription/app

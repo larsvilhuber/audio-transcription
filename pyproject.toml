@@ -1,7 +1,7 @@
 [project]
 name = "audio-transcription"
-version = "1.3.0"
-description = "Flask app for audio transcription using Whisper/WhisperX"
+version = "2.0.0"
+description = "Flask app for audio transcription using WhisperX or Cohere Transcribe"
 requires-python = "==3.12.*"
 dependencies = [
     "torch",
@@ -10,4 +10,9 @@ dependencies = [
     "python-dotenv",
     "flask",
     "python-docx",
+    "transformers>=5.27.0,<6",
 ]
+
+[tool.uv]
+# whisperx declares huggingface-hub<1.0, transformers 5 needs >=2.4. Verified working together.
+override-dependencies = ["huggingface-hub>=2.4,<3"]

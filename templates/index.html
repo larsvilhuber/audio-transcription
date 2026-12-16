@@ -46,9 +46,11 @@
       min-height: 1.25rem;
     }
     #file-input { display: none; }
+    .model-groups { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1.25rem; }
+    .model-group { flex: 1; min-width: 14rem; }
+    .model-group-name { font-size: 0.75rem; color: #6b7280; margin-bottom: 0.25rem; }
     .model-toggle {
       display: flex;
-      margin-top: 1.25rem;
       border: 1px solid #d1d5db;
       border-radius: 8px;
       overflow: hidden;
@@ -65,7 +67,7 @@
       transition: background 0.15s, color 0.15s;
       user-select: none;
     }
-    .model-toggle label:first-of-type { border-right: 1px solid #d1d5db; }
+    .model-toggle label:not(:last-of-type) { border-right: 1px solid #d1d5db; }
     .model-toggle input[type="radio"]:checked + label {
       background: #2563eb;
       color: #fff;
@@ -364,11 +366,26 @@
   <input id="file-input" type="file" accept=".mp3,.m4a,.mp4a,.mp4,.wav,.ogg,.flac,.webm,.aac,.vtt">
   <div id="file-info"></div>
 
-  <div class="model-toggle">
-    <input type="radio" name="model" id="model-precise" value="precise" checked>
-    <label for="model-precise">Precise <small>large-v3, slower</small></label>
-    <input type="radio" name="model" id="model-fast" value="fast">
-    <label for="model-fast">Fast <small>base, quicker</small></label>
+  <div class="model-groups">
+    {% for group, items in model_groups.items() %}
+    <div class="model-group">
+      <div class="model-group-name">{{ group }}</div>
+      <div class="model-toggle">
+        {% for m in items %}
+        <input type="radio" name="model" id="model-{{ m.key }}" value="{{ m.key }}"{% if m.key == default_model %} checked{% endif %}>
+        <label for="model-{{ m.key }}">{{ m.label }} <small>{{ m.hint }}</small></label>
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <div class="start-lang-row" id="mode-row" style="display:none">
+    <label for="mode-select">Transcript</label>
+    <select id="mode-select">
+      <option value="verbatim">Verbatim (keep "um", repetitions)</option>
+      <option value="clean">Clean (remove fillers)</option>
+    </select>
   </div>
 
   <div class="start-lang-row">
@@ -468,6 +485,32 @@
   ];
 
   const startLangSelect = document.getElementById('start-lang-select');
+  const modeSelect      = document.getElementById('mode-select');
+  const modeRow         = document.getElementById('mode-row');
+
+  const MODEL_GROUPS = {{ model_groups|tojson }};
+  const MODELS = Object.values(MODEL_GROUPS).flat();
+  const DEFAULT_MODEL = {{ default_model|tojson }};
+  const findModel = key => MODELS.find(m => m.key === key);
+  const checkedModel = () => document.querySelector('input[name="model"]:checked').value;
+
+  // Disable languages the model can't handle; fall back to Auto if one was picked.
+  function limitLanguages(select, key) {
+    const supported = findModel(key)?.languages;
+    for (const o of select.options) {
+      o.disabled = Boolean(supported && o.value && !supported.includes(o.value));
+    }
+    if (select.selectedOptions[0]?.disabled) select.value = '';
+  }
+
+  function onModelChange() {
+    const key = checkedModel();
+    limitLanguages(startLangSelect, key);
+    limitLanguages(langSelect, key);
+    // Transcript mode only applies to Cohere models (those with a language list).
+    modeRow.style.display = findModel(key)?.languages ? '' : 'none';
+  }
+  document.querySelectorAll('input[name="model"]').forEach(r => r.addEventListener('change', onModelChange));
 
   LANGUAGES.forEach(([code, name]) => {
     for (const sel of [langSelect, startLangSelect]) {
@@ -477,6 +520,7 @@
       sel.appendChild(opt);
     }
   });
+  onModelChange();
 
   function formatBytes(n) {
     if (n < 1024) return n + ' B';
@@ -608,10 +652,11 @@
     currentJobId = null;
     showSpinner('Uploading...');
 
-    const model = document.querySelector('input[name="model"]:checked').value;
+    const model = checkedModel();
     const form = new FormData();
     form.append('audio', selectedFile);
     form.append('model', model);
+    form.append('transcript_mode', modeSelect.value);
     if (forcedLang) form.append('language', forcedLang);
 
     try {
@@ -680,7 +725,7 @@
     return Math.floor(s / 86400) + ' d ago';
   }
 
-  function modelLabel(m) { return m === 'vtt' ? 'VTT' : m === 'fast' ? 'Fast' : 'Precise'; }
+  function modelLabel(m) { return m === 'vtt' ? 'VTT' : findModel(m)?.label ?? m ?? 'Precise'; }
 
   function restoreJob(item) {
     if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
@@ -690,7 +735,7 @@
     statusBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  async function retranscribeRecent(item, model, language, btnEl) {
+  async function retranscribeRecent(item, model, language, mode, btnEl) {
     btnEl.disabled = true;
     if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
     errorMsg.style.display     = 'none';
@@ -704,7 +749,7 @@
       const r = await fetch(`retranscribe/${item.job_id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, language: language || undefined }),
+        body: JSON.stringify({ model, language: language || undefined, transcript_mode: mode }),
       });
       const data = await r.json();
       if (!r.ok || data.error) {
@@ -790,12 +835,18 @@
 
       const modelSel = document.createElement('select');
       modelSel.title = 'Model for re-run';
-      ['precise', 'fast'].forEach(v => {
-        const o = document.createElement('option');
-        o.value = v;
-        o.textContent = modelLabel(v);
-        if (v === (item.model || 'precise')) o.selected = true;
-        modelSel.appendChild(o);
+      const current = findModel(item.model) ? item.model : DEFAULT_MODEL;
+      Object.entries(MODEL_GROUPS).forEach(([group, models]) => {
+        const og = document.createElement('optgroup');
+        og.label = group;
+        models.forEach(m => {
+          const o = document.createElement('option');
+          o.value = m.key;
+          o.textContent = m.label;
+          if (m.key === current) o.selected = true;
+          og.appendChild(o);
+        });
+        modelSel.appendChild(og);
       });
       actions.appendChild(modelSel);
 
@@ -814,10 +865,28 @@
       });
       actions.appendChild(langSel);
 
+      const modeSel = document.createElement('select');
+      modeSel.title = 'Transcript style for re-run';
+      [['verbatim', 'Verbatim'], ['clean', 'Clean']].forEach(([v, text]) => {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = text;
+        if (v === (item.transcript_mode || 'verbatim')) o.selected = true;
+        modeSel.appendChild(o);
+      });
+      actions.appendChild(modeSel);
+
+      const onRerunModel = () => {
+        limitLanguages(langSel, modelSel.value);
+        modeSel.style.display = findModel(modelSel.value)?.languages ? '' : 'none';
+      };
+      modelSel.addEventListener('change', onRerunModel);
+      onRerunModel();
+
       const rbtn = document.createElement('button');
       rbtn.className = 'recent-retr';
       rbtn.innerHTML = '&#8635; Retranscribe';
-      rbtn.addEventListener('click', () => retranscribeRecent(item, modelSel.value, langSel.value, rbtn));
+      rbtn.addEventListener('click', () => retranscribeRecent(item, modelSel.value, langSel.value, modeSel.value, rbtn));
       actions.appendChild(rbtn);
 
       li.appendChild(actions);
