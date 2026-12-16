@@ -150,7 +150,10 @@ curl -s -X POST http://cv-ai/audio/upload \
 # Poll status (returns language once detected)
 curl -s http://cv-ai/audio/status/<job_id>
 
-# Cancel a running job
+# Waiting, running and failed jobs
+curl -s http://cv-ai/audio/active
+
+# Cancel a running job (409 if it has already finished)
 curl -s -X POST http://cv-ai/audio/cancel/<job_id>
 
 # Download results (after status == "done")

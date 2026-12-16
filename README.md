@@ -54,7 +54,9 @@ off by several seconds on audio longer than one 35 s chunk.
 Before loading a model, a job waits until one GPU has enough free memory
 (Precise 6.5 GB, Fast 3 GB, Cohere 2 Nano 3.5 GB, Cohere 2 7 GB; `vram_gb` in
 `transcriber.py`) and uses the freest card. The web page shows the wait and the
-Stop button cancels it. Peaks measured on an 8.6-minute file were 5.8, 2.4, 3.0 and 6.5 GB; a job that
+Stop button cancels it.
+Waiting, running and failed jobs are listed under "In progress", so you can
+return to them after reloading the page. Peaks measured on an 8.6-minute file were 5.8, 2.4, 3.0 and 6.5 GB; a job that
 still runs out of memory waits and retries. A waiting job is lost if the service
 restarts.
 

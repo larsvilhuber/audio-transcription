@@ -299,12 +299,41 @@ def status(job_id):
     return jsonify(resp)
 
 
+@app.route("/active")
+def active():
+    """Jobs still waiting or running, plus failed ones not yet dismissed, so
+    the page can find them again after a reload."""
+    with JOBS_LOCK:
+        jobs = list(JOBS.items())
+    out = []
+    for job_id, job in jobs:
+        status = job.get("status")
+        if status not in ("running", "error"):
+            continue
+        meta = storage.read_meta(job_id) or {}
+        out.append({
+            "job_id": job_id,
+            "status": status,
+            "filename": job.get("filename") or meta.get("filename"),
+            "model": meta.get("model"),
+            "created_at": job.get("created_at") or meta.get("created_at"),
+            "progress": job.get("progress"),
+            "error": job.get("error"),
+        })
+    out.sort(key=lambda j: j["created_at"] or 0, reverse=True)
+    return jsonify(out)
+
+
 @app.route("/cancel/<job_id>", methods=["POST"])
 def cancel(job_id):
     with JOBS_LOCK:
         job = JOBS.get(job_id)
     if job is None:
         return jsonify({"error": "Job not found"}), 404
+    # Never delete results because Stop was clicked just as the job finished.
+    if job.get("status") == "done":
+        return jsonify({"error": "Job already finished"}), 409
+    failed = job.get("status") == "error"
     with _PROCESSES_LOCK:
         p = _PROCESSES.get(job_id)
     if p and p.is_alive():
@@ -318,6 +347,9 @@ def cancel(job_id):
     # A cancelled job has no output worth keeping; drop its dir so it never
     # shows up in the recent list or survives a restart.
     storage.delete_job(job_id)
+    if failed:  # dismissed from the list
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
     return jsonify({"ok": True})
 
 
